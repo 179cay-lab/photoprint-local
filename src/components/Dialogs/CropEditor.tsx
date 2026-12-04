@@ -3,6 +3,7 @@
 // ============================================================
 
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { cropForAspect } from '../../utils/crop';
 import { useProjectStore } from '../../store/useProjectStore';
 import type { CropData, PrintObject } from '../../types';
 import './Dialogs.css';
@@ -297,12 +298,17 @@ export function CropEditor() {
     pushUndo();
 
     const updates: Partial<PrintObject> = { crop };
+    const croppedAspect = (crop.width * imgW) / (crop.height * imgH);
+    const frameAspect = obj.widthMm / (obj.heightMm || 1);
 
-    // In Freesize mode, if auto-adjust is checked, update heightMm so photo does not get distorted on canvas
-    if (ratioMode === 'free' && autoAdjustPrintSize) {
-      const croppedAspect = (crop.width * imgW) / (crop.height * imgH);
-      const newHeightMm = Math.round((obj.widthMm / croppedAspect) * 10) / 10;
-      updates.heightMm = Math.max(5, newHeightMm);
+    if (Math.abs(croppedAspect - frameAspect) > 0.005) {
+      if (ratioMode === 'free' && autoAdjustPrintSize) {
+        // Giữ chiều rộng in, tính lại chiều cao theo vùng cắt
+        updates.heightMm = Math.max(5, Math.round((obj.widthMm / croppedAspect) * 10) / 10);
+      } else {
+        // Giữ đúng cỡ in: nới vùng cắt quanh tâm cho khớp tỉ lệ khung (tránh ảnh bị méo khi in)
+        updates.crop = cropForAspect({ ...obj, crop }, obj.widthMm, obj.heightMm);
+      }
     }
 
     updateObject(obj.id, updates);

@@ -108,7 +108,6 @@ export function PrintPreview() {
                       transformOrigin: 'top left',
                       overflow: 'hidden',
                       boxSizing: 'border-box',
-                      border: hasBorder ? `${borderPx}px solid ${borderColor}` : undefined,
                     }}
                   >
                     <img
@@ -126,6 +125,17 @@ export function PrintPreview() {
                         display: 'block',
                       }}
                     />
+                    {hasBorder && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          border: `${borderPx}px solid ${borderColor}`,
+                          boxSizing: 'border-box',
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    )}
                   </div>
                 );
               })}

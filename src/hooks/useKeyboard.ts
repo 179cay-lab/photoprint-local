@@ -4,7 +4,8 @@
 
 import { useEffect } from 'react';
 import { useProjectStore } from '../store/useProjectStore';
-import { loadImageFile } from '../utils/image';
+import { loadImageFiles } from '../utils/image';
+import { footprint } from '../utils/crop';
 
 export function useKeyboard() {
   const undo = useProjectStore((s) => s.undo);
@@ -79,15 +80,9 @@ export function useKeyboard() {
         return;
       }
 
-      // Paste: Ctrl+V / Cmd+V
-      if (modifier && (e.key === 'v' || e.key === 'V')) {
-        const state = useProjectStore.getState();
-        if (state.clipboard && state.clipboard.length > 0) {
-          e.preventDefault();
-          paste();
-          return;
-        }
-      }
+      // Paste: Ctrl+V / Cmd+V được xử lý trong sự kiện 'paste' bên dưới
+      // (ưu tiên ảnh copy từ máy/ảnh chụp màn hình, nếu không có mới dán ảnh đã copy trong app).
+      if (modifier && (e.key === 'v' || e.key === 'V')) return;
 
       // Duplicate: Ctrl+D / Cmd+D
       if (modifier && (e.key === 'd' || e.key === 'D')) {
@@ -156,9 +151,12 @@ export function useKeyboard() {
         activeIds.forEach((id) => {
           const obj = state.objects.find((o) => o.id === id);
           if (obj) {
+            const fp = footprint(obj);
+            const mx = fp.x + dx < 0 ? -fp.x : dx;
+            const my = fp.y + dy < 0 ? -fp.y : dy;
             updateObject(id, {
-              xMm: Math.max(0, obj.xMm + dx),
-              yMm: Math.max(0, obj.yMm + dy),
+              xMm: Math.round((obj.xMm + mx) * 100) / 100,
+              yMm: Math.round((obj.yMm + my) * 100) / 100,
             });
           }
         });
@@ -188,13 +186,8 @@ export function useKeyboard() {
 
         if (imageFiles.length > 0) {
           e.preventDefault();
-          const loaded = await Promise.all(
-            imageFiles.map(async (f) => {
-              const res = await loadImageFile(f);
-              return { ...res, fileName: f.name || 'Ảnh dán.png' };
-            })
-          );
-          openSizePicker(loaded);
+          const { loaded } = await loadImageFiles(imageFiles);
+          if (loaded.length > 0) openSizePicker(loaded.map((l) => ({ ...l, fileName: l.fileName || 'Ảnh dán.png' })));
           return;
         }
       }

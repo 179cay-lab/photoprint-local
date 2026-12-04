@@ -4,6 +4,8 @@ import { mmToCm, cmToMm, calculatePrintDPI } from '../../utils/units';
 import { MIN_PRINT_DPI, PAPER_SIZES } from '../../constants/paper';
 import { PRINT_OPTIMIZE_PRESET, isDefaultColor, colorDataToCSSFilter } from '../../utils/color';
 import { DEFAULT_COLOR } from '../../types';
+import { NumberInput } from '../common/NumberInput';
+import { footprint } from '../../utils/crop';
 import './Sidebar.css';
 
 export function RightSidebar() {
@@ -12,6 +14,7 @@ export function RightSidebar() {
   const setPaperSize = useProjectStore((s) => s.setPaperSize);
   const selectedObjectId = useProjectStore((s) => s.selectedObjectId);
   const updateObject = useProjectStore((s) => s.updateObject);
+  const resizeObjects = useProjectStore((s) => s.resizeObjects);
   const removeSelected = useProjectStore((s) => s.removeSelected);
   const duplicateSelected = useProjectStore((s) => s.duplicateSelected);
   const copySelected = useProjectStore((s) => s.copySelected);
@@ -122,13 +125,13 @@ export function RightSidebar() {
               <div className="prop-row">
                 <span className="prop-label">Khoảng trắng:</span>
                 <div className="prop-input-group" style={{ width: '85px' }}>
-                  <input
-                    type="number"
+                  <NumberInput
                     step="0.05"
                     min="0"
                     max="5"
-                    value={spacingCm.toFixed(1)}
-                    onChange={(e) => setSpacingMm(cmToMm(parseFloat(e.target.value) || 0))}
+                    value={spacingCm}
+                    decimals={2}
+                    onCommit={(v) => setSpacingMm(cmToMm(v))}
                   />
                   <span className="prop-input-unit">cm</span>
                 </div>
@@ -197,14 +200,14 @@ export function RightSidebar() {
               <div className="prop-row">
                 <span className="prop-label">Độ rộng lề:</span>
                 <div className="prop-input-group" style={{ width: '85px' }}>
-                  <input
-                    type="number"
+                  <NumberInput
                     step="0.1"
                     min="0"
                     max="5"
-                    value={marginCm.toFixed(1)}
+                    value={marginCm}
+                    decimals={2}
                     disabled={!marginEnabled}
-                    onChange={(e) => setMarginMm(cmToMm(parseFloat(e.target.value) || 0))}
+                    onCommit={(v) => setMarginMm(cmToMm(v))}
                   />
                   <span className="prop-input-unit">cm</span>
                 </div>
@@ -252,14 +255,14 @@ export function RightSidebar() {
               <div className="prop-row">
                 <span className="prop-label">Độ dày viền:</span>
                 <div className="prop-input-group" style={{ width: '85px' }}>
-                  <input
-                    type="number"
+                  <NumberInput
                     step="0.05"
                     min="0.05"
                     max="2"
-                    value={borderWidthMm.toFixed(2)}
+                    value={borderWidthMm}
+                    decimals={2}
                     disabled={!borderEnabled}
-                    onChange={(e) => setBorderWidthMm(parseFloat(e.target.value) || 0.25)}
+                    onCommit={(v) => setBorderWidthMm(v)}
                   />
                   <span className="prop-input-unit">mm</span>
                 </div>
@@ -405,31 +408,21 @@ export function RightSidebar() {
   const lowRes = printDPI < MIN_PRINT_DPI;
 
   const handleSizeChange = (field: 'widthMm' | 'heightMm', valueCm: number) => {
-    pushUndo();
-    const valueMm = cmToMm(valueCm);
-    if (valueMm <= 0) return;
-
-    if (lockRatio) {
-      const currentRatio = obj.widthMm / (obj.heightMm || 1);
-      if (field === 'widthMm') {
-        updateObject(obj.id, {
-          widthMm: Math.max(1, valueMm),
-          heightMm: Math.max(1, valueMm / currentRatio),
-        });
-      } else {
-        updateObject(obj.id, {
-          widthMm: Math.max(1, valueMm * currentRatio),
-          heightMm: Math.max(1, valueMm),
-        });
-      }
-    } else {
-      updateObject(obj.id, { [field]: Math.max(1, valueMm) });
-    }
+    const valueMm = Math.max(1, cmToMm(valueCm));
+    const ratio = obj.widthMm / (obj.heightMm || 1);
+    // Khóa tỷ lệ: cạnh còn lại tự tính theo. Tự do: đổi riêng một cạnh và ẢNH ĐƯỢC CẮT LẠI cho vừa (không bị méo).
+    const w = field === 'widthMm' ? valueMm : lockRatio ? valueMm * ratio : obj.widthMm;
+    const h = field === 'heightMm' ? valueMm : lockRatio ? valueMm / ratio : obj.heightMm;
+    resizeObjects([obj.id], w, h);
   };
 
+  // X/Y là góc trên-trái của khung ảnh trên giấy (đúng cả khi ảnh đang xoay)
+  const fp = footprint(obj);
   const handlePositionChange = (field: 'xMm' | 'yMm', valueMm: number) => {
     pushUndo();
-    updateObject(obj.id, { [field]: Math.max(0, valueMm) });
+    const v = Math.max(0, valueMm);
+    if (field === 'xMm') updateObject(obj.id, { xMm: Math.round((obj.xMm + v - fp.x) * 100) / 100 });
+    else updateObject(obj.id, { yMm: Math.round((obj.yMm + v - fp.y) * 100) / 100 });
   };
 
   const handleRotation = (deg: number) => {
@@ -508,12 +501,12 @@ export function RightSidebar() {
             <div className="prop-row" style={{ marginTop: '6px' }}>
               <span className="prop-label">Rộng:</span>
               <div className="prop-input-group">
-                <input
-                  type="number"
+                <NumberInput
                   step="0.1"
-                  min="0.5"
-                  value={mmToCm(obj.widthMm).toFixed(1)}
-                  onChange={(e) => handleSizeChange('widthMm', parseFloat(e.target.value) || 0)}
+                  min="0.1"
+                  value={mmToCm(obj.widthMm)}
+                  decimals={2}
+                  onCommit={(v) => handleSizeChange('widthMm', v)}
                 />
                 <span className="prop-input-unit">cm</span>
               </div>
@@ -522,12 +515,12 @@ export function RightSidebar() {
             <div className="prop-row">
               <span className="prop-label">Cao:</span>
               <div className="prop-input-group">
-                <input
-                  type="number"
+                <NumberInput
                   step="0.1"
-                  min="0.5"
-                  value={mmToCm(obj.heightMm).toFixed(1)}
-                  onChange={(e) => handleSizeChange('heightMm', parseFloat(e.target.value) || 0)}
+                  min="0.1"
+                  value={mmToCm(obj.heightMm)}
+                  decimals={2}
+                  onCommit={(v) => handleSizeChange('heightMm', v)}
                 />
                 <span className="prop-input-unit">cm</span>
               </div>
@@ -582,12 +575,12 @@ export function RightSidebar() {
             <div className="prop-row">
               <span className="prop-label">Cách trái (X):</span>
               <div className="prop-input-group">
-                <input
-                  type="number"
+                <NumberInput
                   step="0.1"
                   min="0"
-                  value={mmToCm(obj.xMm).toFixed(1)}
-                  onChange={(e) => handlePositionChange('xMm', cmToMm(parseFloat(e.target.value) || 0))}
+                  value={mmToCm(fp.x)}
+                  decimals={2}
+                  onCommit={(v) => handlePositionChange('xMm', cmToMm(v))}
                 />
                 <span className="prop-input-unit">cm</span>
               </div>
@@ -596,12 +589,12 @@ export function RightSidebar() {
             <div className="prop-row">
               <span className="prop-label">Cách trên (Y):</span>
               <div className="prop-input-group">
-                <input
-                  type="number"
+                <NumberInput
                   step="0.1"
                   min="0"
-                  value={mmToCm(obj.yMm).toFixed(1)}
-                  onChange={(e) => handlePositionChange('yMm', cmToMm(parseFloat(e.target.value) || 0))}
+                  value={mmToCm(fp.y)}
+                  decimals={2}
+                  onCommit={(v) => handlePositionChange('yMm', cmToMm(v))}
                 />
                 <span className="prop-input-unit">cm</span>
               </div>
@@ -627,14 +620,14 @@ export function RightSidebar() {
             <div className="prop-row" style={{ marginTop: '6px' }}>
               <span className="prop-label">Độ dày:</span>
               <div className="prop-input-group" style={{ width: '85px' }}>
-                <input
-                  type="number"
+                <NumberInput
                   step="0.05"
                   min="0.05"
                   max="2"
-                  value={borderWidthMm.toFixed(2)}
+                  value={borderWidthMm}
+                  decimals={2}
                   disabled={!borderEnabled}
-                  onChange={(e) => setBorderWidthMm(parseFloat(e.target.value) || 0.25)}
+                  onCommit={(v) => setBorderWidthMm(v)}
                 />
                 <span className="prop-input-unit">mm</span>
               </div>

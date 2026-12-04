@@ -3,15 +3,56 @@
 // ============================================================
 
 import { useEffect, useRef, useCallback } from 'react';
-import { Canvas, FabricImage, ActiveSelection } from 'fabric';
+import { Canvas, FabricImage, ActiveSelection, Point, util } from 'fabric';
+import type { FabricObject } from 'fabric';
+import type { PrintObject } from '../../types';
+import { cropForAspect } from '../../utils/crop';
 import { useProjectStore } from '../../store/useProjectStore';
 import { PAPER_SIZES, ACCEPTED_EXTENSIONS } from '../../constants/paper';
 import { mmToPx, pxToMm } from '../../utils/units';
 import { colorDataToCSSFilter, isDefaultColor } from '../../utils/color';
-import { loadImageFile, isAcceptedImage } from '../../utils/image';
+import { loadImageFiles } from '../../utils/image';
 import { Ruler } from './Ruler';
 import { FloatingToolbar } from './FloatingToolbar';
 import './Canvas.css';
+
+// Mỗi ảnh nguồn chỉ giải mã 1 lần, dùng chung cho mọi bản sao trên giấy.
+// Bản cũ tạo 1 ảnh giải mã riêng cho mỗi bản sao (xếp kín 36 ảnh thẻ = 36 lần giải mã) => tốn RAM, chậm.
+const elementCache = new Map<string, Promise<HTMLImageElement>>();
+function loadElement(src: string): Promise<HTMLImageElement> {
+  let p = elementCache.get(src);
+  if (!p) {
+    p = new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => {
+        elementCache.delete(src);
+        reject(new Error('Không tải được ảnh'));
+      };
+      img.src = src;
+    });
+    elementCache.set(src, p);
+    // Giới hạn bộ đệm để không giữ mãi ảnh đã xoá
+    if (elementCache.size > 200) elementCache.delete(elementCache.keys().next().value as string);
+  }
+  return p;
+}
+
+/** Đọc vị trí/kích thước THẬT của ảnh trên giấy (đúng cả khi đang chọn nhiều ảnh cùng lúc). */
+function readGeometry(fo: FabricObject) {
+  const m = fo.calcTransformMatrix();
+  const d = util.qrDecompose(m);
+  const corner = util.transformPoint(new Point(-(fo.width || 0) / 2, -(fo.height || 0) / 2), m);
+  return {
+    xMm: pxToMm(corner.x),
+    yMm: pxToMm(corner.y),
+    widthMm: pxToMm((fo.width || 0) * Math.abs(d.scaleX)),
+    heightMm: pxToMm((fo.height || 0) * Math.abs(d.scaleY)),
+    rotation: ((d.angle % 360) + 360) % 360,
+  };
+}
+
+const r2 = (v: number) => Math.round(v * 100) / 100;
 
 export function CanvasEditor() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -19,6 +60,8 @@ export function CanvasEditor() {
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isSyncingRef = useRef(false);
+  /** Ảnh đang tải lên canvas (tránh tạo trùng khi store đổi liên tục lúc ảnh chưa tải xong). */
+  const pendingRef = useRef(new Set<string>());
 
   const paperSize = useProjectStore((s) => s.paperSize);
   const objects = useProjectStore((s) => s.objects);
@@ -66,6 +109,7 @@ export function CanvasEditor() {
     });
 
     fabricRef.current = canvas;
+    pendingRef.current.clear();
 
     // Selection events
     const syncSelection = () => {
@@ -89,51 +133,36 @@ export function CanvasEditor() {
     // Object modified (move, resize, rotate)
     canvas.on('object:modified', (e) => {
       if (isSyncingRef.current) return;
-      const target = e.target;
-      if (!target) return;
+      if (!e.target) return;
 
+      const state = useProjectStore.getState();
+      const byId = new Map(state.objects.map((o) => [o.id, o]));
+      const updates: Array<[string, Partial<PrintObject>]> = [];
+
+      canvas.getActiveObjects().forEach((child) => {
+        const id = getObjId(child);
+        const obj = id ? byId.get(id) : undefined;
+        if (!id || !obj) return;
+        const g = readGeometry(child);
+        const next: Partial<PrintObject> = {
+          xMm: r2(g.xMm),
+          yMm: r2(g.yMm),
+          widthMm: r2(g.widthMm),
+          heightMm: r2(g.heightMm),
+          rotation: r2(g.rotation),
+        };
+        // Kéo cạnh làm đổi tỉ lệ khung => cắt lại ảnh cho khớp thay vì kéo méo ảnh
+        const oldAspect = obj.widthMm / (obj.heightMm || 1);
+        const newAspect = g.widthMm / (g.heightMm || 1);
+        if (Math.abs(newAspect - oldAspect) / oldAspect > 0.005) {
+          next.crop = cropForAspect(obj, g.widthMm, g.heightMm);
+        }
+        updates.push([id, next]);
+      });
+
+      if (updates.length === 0) return;
       pushUndo();
-
-      const activeObjs = canvas.getActiveObjects();
-      if (activeObjs.length > 1) {
-        // Multiple objects moved / transformed together
-        activeObjs.forEach((child) => {
-          const childId = getObjId(child);
-          if (!childId) return;
-
-          const point = child.getPointByOrigin('left', 'top');
-          const visualWidth = (child.width || 0) * (child.scaleX || 1);
-          const visualHeight = (child.height || 0) * (child.scaleY || 1);
-
-          updateObject(childId, {
-            xMm: pxToMm(point.x),
-            yMm: pxToMm(point.y),
-            widthMm: pxToMm(visualWidth),
-            heightMm: pxToMm(visualHeight),
-            rotation: child.angle || 0,
-          });
-        });
-      } else {
-        const id = getObjId(target);
-        if (!id) return;
-
-        const left = target.left || 0;
-        const top = target.top || 0;
-        const scaleX = target.scaleX || 1;
-        const scaleY = target.scaleY || 1;
-        const angle = target.angle || 0;
-
-        const visualWidth = (target.width || 0) * scaleX;
-        const visualHeight = (target.height || 0) * scaleY;
-
-        updateObject(id, {
-          xMm: pxToMm(left),
-          yMm: pxToMm(top),
-          widthMm: pxToMm(visualWidth),
-          heightMm: pxToMm(visualHeight),
-          rotation: angle,
-        });
-      }
+      updates.forEach(([id, u]) => updateObject(id, u));
     });
 
     return () => {
@@ -179,8 +208,9 @@ export function CanvasEditor() {
     });
 
     // Add or update objects
-    const promises = objects.map(async (obj) => {
-      const existing = fabricObjects.find((fo) => getObjId(fo) === obj.id);
+    const promises = objects.map(async (storeObj) => {
+      let obj = storeObj;
+      const existing = fabricObjects.find((fo) => getObjId(fo) === storeObj.id);
 
       const applyImageCropAndSize = (targetImg: FabricImage) => {
         const el = targetImg.getElement();
@@ -243,19 +273,11 @@ export function CanvasEditor() {
           mtr: true,
         });
 
-        // Cutting border (viền đen cắt ảnh thẻ)
-        if (borderEnabled && borderWidthMm > 0) {
-          targetImg.set({
-            stroke: borderColor,
-            strokeWidth: mmToPx(borderWidthMm),
-            strokeUniform: true,
-          });
-        } else {
-          targetImg.set({
-            stroke: undefined,
-            strokeWidth: 0,
-          });
-        }
+        // Viền cắt: vẽ NẰM TRONG mép ảnh giống hệt bản in (CSS border-box).
+        // Bản cũ dùng stroke của Fabric => viền nằm giữa mép, làm khung to hơn và lệch vị trí so với bản in.
+        targetImg.set({ stroke: undefined, strokeWidth: 0 });
+        (targetImg as any)._borderPx = borderEnabled && borderWidthMm > 0 ? mmToPx(borderWidthMm) : 0;
+        (targetImg as any)._borderColor = borderColor;
 
         // Real-time live color filters on canvas
         const filterStr = !isDefaultColor(obj.color) ? colorDataToCSSFilter(obj.color) : 'none';
@@ -277,6 +299,20 @@ export function CanvasEditor() {
             } else {
               origRenderFill(ctx);
             }
+            const bpx = (this as any)._borderPx as number;
+            if (bpx > 0) {
+              const w = this.width, h = this.height;
+              const bx = bpx / Math.abs(this.scaleX || 1); // đổi về đơn vị pixel ảnh
+              const by = bpx / Math.abs(this.scaleY || 1);
+              ctx.save();
+              ctx.filter = 'none';
+              ctx.fillStyle = (this as any)._borderColor || '#000';
+              ctx.fillRect(-w / 2, -h / 2, w, by);
+              ctx.fillRect(-w / 2, h / 2 - by, w, by);
+              ctx.fillRect(-w / 2, -h / 2, bx, h);
+              ctx.fillRect(w / 2 - bx, -h / 2, bx, h);
+              ctx.restore();
+            }
           };
         }
 
@@ -294,21 +330,27 @@ export function CanvasEditor() {
           });
           existing.setCoords();
         }
-      } else {
-        // Create new fabric image
+      } else if (!pendingRef.current.has(obj.id)) {
+        // Create new fabric image (dùng chung ảnh đã giải mã)
+        pendingRef.current.add(obj.id);
         try {
-          const img = await FabricImage.fromURL(obj.sourceImageDataUrl, {
-            crossOrigin: 'anonymous',
-          });
+          const el = await loadElement(obj.sourceImageDataUrl);
+          // Trong lúc tải, ảnh có thể đã bị xoá/đổi cỡ/đổi canvas => luôn lấy bản mới nhất
+          const latest = useProjectStore.getState().objects.find((o) => o.id === obj.id);
+          if (!latest || fabricRef.current !== canvas) return;
+          if (canvas.getObjects().some((fo) => getObjId(fo) === obj.id)) return;
 
-          img.set({
-            data: { objectId: obj.id },
-          } as Record<string, unknown>);
-
+          const img = new FabricImage(el);
+          img.set({ data: { objectId: obj.id } } as Record<string, unknown>);
+          obj = latest;
           applyImageCropAndSize(img);
-          canvas.add(img);
+          // Giữ đúng thứ tự lớp theo store
+          const order = useProjectStore.getState().objects.findIndex((o) => o.id === obj.id);
+          canvas.insertAt(Math.min(order, canvas.getObjects().length), img);
         } catch (err) {
           console.error('Failed to load image to canvas:', err);
+        } finally {
+          pendingRef.current.delete(obj.id);
         }
       }
     });
@@ -343,7 +385,7 @@ export function CanvasEditor() {
       canvas.requestRenderAll();
       isSyncingRef.current = false;
     });
-  }, [objects, borderEnabled, borderWidthMm, borderColor, lockRatio]);
+  }, [objects, borderEnabled, borderWidthMm, borderColor, lockRatio, paperSize]); // paperSize: canvas được tạo lại khi đổi khổ
 
   // Sync selection highlight when selected IDs change from store
   useEffect(() => {
@@ -404,15 +446,9 @@ export function CanvasEditor() {
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer.files.length > 0) {
-        const files = Array.from(e.dataTransfer.files).filter(isAcceptedImage);
-        if (files.length === 0) return;
-
-        const loaded = await Promise.all(
-          files.map(async (f) => {
-            const result = await loadImageFile(f);
-            return { ...result, fileName: f.name };
-          })
-        );
+        const { loaded, failed } = await loadImageFiles(Array.from(e.dataTransfer.files));
+        if (failed.length > 0) useProjectStore.getState().showToast(`⚠️ Bỏ qua ${failed.length} file không mở được (chỉ nhận JPG, PNG, WEBP)`);
+        if (loaded.length === 0) return;
         openSizePicker(loaded);
       }
     },
@@ -427,16 +463,12 @@ export function CanvasEditor() {
   // Handle direct file input on canvas
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
-      const files = Array.from(e.target.files).filter(isAcceptedImage);
-      if (files.length === 0) return;
-      const loaded = await Promise.all(
-        files.map(async (f) => {
-          const res = await loadImageFile(f);
-          return { ...res, fileName: f.name };
-        })
-      );
+      const input = e.target;
+      const { loaded, failed } = await loadImageFiles(Array.from(input.files!));
+      input.value = '';
+      if (failed.length > 0) useProjectStore.getState().showToast(`⚠️ Bỏ qua ${failed.length} file không mở được (chỉ nhận JPG, PNG, WEBP)`);
+      if (loaded.length === 0) return;
       openSizePicker(loaded);
-      e.target.value = '';
     }
   };
 

@@ -53,7 +53,7 @@ export function calculatePrintDPI(
   const printHeightInches = printHeightMm / MM_PER_INCH;
   const dpiW = imageWidthPx / printWidthInches;
   const dpiH = imageHeightPx / printHeightInches;
-  return Math.min(dpiW, dpiH);
+  return Math.round(Math.min(dpiW, dpiH));
 }
 
 /**

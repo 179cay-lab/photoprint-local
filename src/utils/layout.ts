@@ -3,6 +3,7 @@
 // ============================================================
 
 import type { PrintObject } from '../types';
+import { footprint, normAngle, positionForFootprint } from './crop';
 
 interface LayoutResult {
   /** Updated objects with new positions */
@@ -14,14 +15,14 @@ interface LayoutResult {
 }
 
 /**
- * Auto-arrange objects on the paper using greedy row packing with safe margins.
+ * Xếp ảnh theo hàng (giữ thứ tự), có lề an toàn và khoảng cách.
  *
- * @param objects       - Array of PrintObjects to arrange
- * @param paperW        - Paper width in mm
- * @param paperH        - Paper height in mm
- * @param spacingMm     - Spacing between objects in mm
- * @param marginMm      - Safe page margin in mm (0 if disabled)
- * @returns LayoutResult with updated positions
+ * Sửa so với bản cũ:
+ *  - KHÔNG đổi widthMm/heightMm khi xoay (bản cũ vừa hoán đổi W/H vừa xoay 90° => ảnh bị méo,
+ *    bị "co lại" và văng ra ngoài vì ảnh xoay quanh góc trên-trái).
+ *  - Dùng khung bao thật của ảnh đã xoay để tính chỗ.
+ *  - Không xoá góc xoay sẵn có của ảnh.
+ *  - Ảnh không vừa trang được báo bằng `overflow` thay vì chồng lên nhau.
  */
 export function autoLayout(
   objects: PrintObject[],
@@ -34,104 +35,54 @@ export function autoLayout(
     return { objects: [], fitted: 0, overflow: 0 };
   }
 
-  const result: PrintObject[] = [];
-  const startX = Math.max(0, marginMm);
-  const startY = Math.max(0, marginMm);
-  const maxX = paperW - startX;
-  const maxY = paperH - startY;
+  const m = Math.max(0, marginMm);
+  const maxX = paperW - m;
+  const maxY = paperH - m;
+  const eps = 0.05;
 
-  let currentX = startX;
-  let currentY = startY;
-  let rowHeight = 0;
+  let x = m;
+  let y = m;
+  let rowH = 0;
   let fitted = 0;
+  const result: PrintObject[] = [];
+
+  const sizeAt = (obj: PrintObject, rot: number) => footprint({ ...obj, xMm: 0, yMm: 0, rotation: rot });
 
   for (const obj of objects) {
-    const w = obj.widthMm;
-    const h = obj.heightMm;
+    const rot0 = normAngle(obj.rotation || 0);
+    const rot1 = normAngle(rot0 + 90);
+    const f0 = sizeAt(obj, rot0);
+    const f1 = sizeAt(obj, rot1);
 
-    let placed = false;
+    const fitsHere = (f: { w: number; h: number }) => x + f.w <= maxX + eps && y + f.h <= maxY + eps;
+    const fitsNewRow = (f: { w: number; h: number }) => m + f.w <= maxX + eps && y + rowH + spacingMm + f.h <= maxY + eps;
 
-    // Try normal orientation
-    if (tryPlace(w, h)) {
-      result.push({
-        ...obj,
-        xMm: currentX,
-        yMm: currentY,
-        rotation:
-          obj.rotation % 360 === 90 || obj.rotation % 360 === 270
-            ? 0
-            : obj.rotation,
-      });
-      currentX += w + spacingMm;
-      rowHeight = Math.max(rowHeight, h);
-      placed = true;
-      fitted++;
-    }
-    // Try rotated 90° if normal doesn't fit
-    else if (tryPlace(h, w)) {
-      result.push({
-        ...obj,
-        xMm: currentX,
-        yMm: currentY,
-        widthMm: h,
-        heightMm: w,
-        rotation: 90,
-      });
-      currentX += h + spacingMm;
-      rowHeight = Math.max(rowHeight, w);
-      placed = true;
-      fitted++;
+    let rot = rot0;
+    let f = f0;
+    let ok = false;
+
+    if (fitsHere(f0)) ok = true;
+    else if (fitsNewRow(f0)) {
+      x = m; y += rowH + spacingMm; rowH = 0; ok = true;
+    } else if (fitsHere(f1)) {
+      rot = rot1; f = f1; ok = true;
+    } else if (fitsNewRow(f1)) {
+      x = m; y += rowH + spacingMm; rowH = 0; rot = rot1; f = f1; ok = true;
     }
 
-    if (!placed) {
-      // Start a new row
-      currentX = startX;
-      currentY += rowHeight + spacingMm;
-      rowHeight = 0;
-
-      if (tryPlace(w, h)) {
-        result.push({
-          ...obj,
-          xMm: currentX,
-          yMm: currentY,
-          rotation:
-            obj.rotation % 360 === 90 || obj.rotation % 360 === 270
-              ? 0
-              : obj.rotation,
-        });
-        currentX += w + spacingMm;
-        rowHeight = Math.max(rowHeight, h);
-        fitted++;
-      } else if (tryPlace(h, w)) {
-        result.push({
-          ...obj,
-          xMm: currentX,
-          yMm: currentY,
-          widthMm: h,
-          heightMm: w,
-          rotation: 90,
-        });
-        currentX += h + spacingMm;
-        rowHeight = Math.max(rowHeight, w);
-        fitted++;
-      } else {
-        // Doesn't fit on this sheet
-        result.push({ ...obj, xMm: currentX, yMm: currentY });
-      }
+    if (!ok) {
+      // Không vừa trang: giữ nguyên vị trí cũ để người dùng tự xử lý
+      result.push(obj);
+      continue;
     }
+
+    result.push({ ...obj, rotation: rot, ...positionForFootprint(obj, rot, x, y) });
+    x += f.w + spacingMm;
+    rowH = Math.max(rowH, f.h);
+    fitted++;
   }
 
-  function tryPlace(objW: number, objH: number): boolean {
-    if (currentX + objW > maxX + 0.1) return false;
-    if (currentY + objH > maxY + 0.1) return false;
-    return true;
-  }
-
-  return {
-    objects: result,
-    fitted,
-    overflow: objects.length - fitted,
-  };
+  return { objects: result, fitted, overflow: objects.length - fitted };
 }
 
 /**
@@ -145,16 +96,14 @@ export function calculateOptimalSpacing(
 ): number {
   if (objects.length < 2) return defaultSpacingMm;
 
-  // Estimate number of columns based on average object width
-  const avgW =
-    objects.reduce((sum, o) => sum + o.widthMm, 0) / objects.length;
+  const widths = objects.map((o) => footprint(o).w);
+  const avgW = widths.reduce((sum, w) => sum + w, 0) / widths.length;
   const printableW = paperW - marginMm * 2;
-  const cols = Math.floor(printableW / avgW);
+  const cols = Math.min(objects.length, Math.floor(printableW / avgW));
 
   if (cols <= 1) return defaultSpacingMm;
 
-  const totalItemW = cols * avgW;
-  const remainingSpace = printableW - totalItemW;
+  const remainingSpace = printableW - cols * avgW;
   const optimal = remainingSpace / (cols - 1);
 
   return Math.max(0, Math.round(optimal * 10) / 10);

@@ -12,6 +12,40 @@ import type {
 import { PAPER_SIZES, DEFAULT_SPACING_MM } from '../constants/paper';
 import { autoLayout, calculateOptimalSpacing } from '../utils/layout';
 import { getRotatedPositionAroundCenter } from '../utils/geometry';
+import { findFreeSpot, footprint, keepOrientation, normAngle, positionForFootprint, resizeWithCrop, round2 } from '../utils/crop';
+
+/** Đặt các ảnh mới vào chỗ trống trên giấy mà KHÔNG xếp lại các ảnh đã có. Trả về số ảnh hết chỗ. */
+function placeIntoFreeSpots(
+  existing: PrintObject[],
+  incoming: PrintObject[],
+  paperW: number,
+  paperH: number,
+  margin: number,
+  gap: number
+): { placed: PrintObject[]; outside: number } {
+  const taken = existing.map(footprint);
+  const placed: PrintObject[] = [];
+  let outside = 0;
+  for (const obj of incoming) {
+    const fp = footprint({ ...obj, xMm: 0, yMm: 0 });
+    let spot = findFreeSpot(fp.w, fp.h, taken, paperW, paperH, margin, gap);
+    let rotation = obj.rotation || 0;
+    if (!spot) {
+      // Thử xoay 90° nếu nằm ngang mới vừa chỗ trống
+      const rot = normAngle(rotation + 90);
+      const fpr = footprint({ ...obj, xMm: 0, yMm: 0, rotation: rot });
+      const s2 = findFreeSpot(fpr.w, fpr.h, taken, paperW, paperH, margin, gap);
+      if (s2) { spot = s2; rotation = rot; }
+    }
+    if (!spot) outside++;
+    const pos = spot ? positionForFootprint(obj, rotation, spot.x, spot.y) : positionForFootprint(obj, rotation, margin, margin);
+    const next = { ...obj, rotation, ...pos };
+    placed.push(next);
+    taken.push(footprint(next));
+  }
+  return { placed, outside };
+}
+
 
 // ---- Undo/Redo State Snapshot ----
 interface UndoSnapshot {
@@ -34,6 +68,10 @@ interface ProjectState {
 
   // Add image
   addObject: (obj: Omit<PrintObject, 'id'>) => string;
+  /** Thêm nhiều ảnh một lần (1 bước hoàn tác), đặt vào chỗ trống, không xếp lại ảnh cũ. */
+  addObjects: (objs: Omit<PrintObject, 'id'>[]) => string[];
+  /** Đổi cỡ in cho các ảnh (cắt lại cho khớp tỉ lệ, không méo). */
+  resizeObjects: (ids: string[], widthMm: number, heightMm: number, opts?: { keepOrientation?: boolean; silent?: boolean }) => void;
   removeObject: (id: string) => void;
   removeSelected: () => void;
   updateObject: (id: string, updates: Partial<PrintObject>) => void;
@@ -173,6 +211,12 @@ interface ProjectState {
 
 let _toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+function keepValidSelection(state: { selectedObjectIds: string[] }, objects: PrintObject[]) {
+  const ids = new Set(objects.map((o) => o.id));
+  const sel = state.selectedObjectIds.filter((id) => ids.has(id));
+  return { selectedObjectIds: sel, selectedObjectId: sel[0] || null };
+}
+
 export const useProjectStore = create<ProjectState>((set, get) => ({
   // ---- Paper ----
   paperSize: (localStorage.getItem('photoprint_paperSize') as PaperSizeType) || 'A4',
@@ -302,6 +346,40 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     return id;
   },
 
+  addObjects: (objs) => {
+    if (objs.length === 0) return [];
+    const state = get();
+    const paper = PAPER_SIZES[state.paperSize];
+    const margin = state.marginEnabled ? state.marginMm : 0;
+    const incoming: PrintObject[] = objs.map((o) => ({ ...o, id: uuidv4() }));
+    const { placed, outside } = placeIntoFreeSpots(state.objects, incoming, paper.widthMm, paper.heightMm, margin, state.spacingMm);
+    state.pushUndo();
+    const ids = placed.map((o) => o.id);
+    set((s) => ({ objects: [...s.objects, ...placed], selectedObjectId: ids[0] || null, selectedObjectIds: ids }));
+    if (outside > 0) {
+      get().showToast(`⚠️ Giấy đã hết chỗ: ${outside} ảnh đang nằm chồng ở góc trên. Hãy bấm "Tự động xếp", đổi cỡ nhỏ hơn hoặc dùng khổ A4.`);
+    } else {
+      get().showToast(`✓ Đã thêm ${placed.length} ảnh vào giấy`);
+    }
+    return ids;
+  },
+
+  resizeObjects: (ids, widthMm, heightMm, opts) => {
+    const idSet = new Set(ids);
+    if (idSet.size === 0 || widthMm <= 0 || heightMm <= 0) return;
+    get().pushUndo();
+    set((s) => ({
+      objects: s.objects.map((o) => {
+        if (!idSet.has(o.id)) return o;
+        const [w, h] = opts?.keepOrientation ? keepOrientation(o, widthMm, heightMm) : [widthMm, heightMm];
+        // Giữ nguyên góc trên-trái của khung bao khi đổi cỡ (không để ảnh "trôi" khi đang xoay)
+        const fp = footprint(o);
+        const next = { ...o, ...resizeWithCrop(o, w, h) };
+        return { ...next, ...positionForFootprint(next, next.rotation || 0, fp.x, fp.y) };
+      }),
+    }));
+  },
+
   removeObject: (id) => {
     get().pushUndo();
     set((s) => ({
@@ -378,10 +456,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         o.id === id
           ? {
               ...o,
+              ...resizeWithCrop(o, paper.widthMm, paper.heightMm), // cắt cho vừa, không kéo méo ảnh
               xMm: 0,
               yMm: 0,
-              widthMm: paper.widthMm,
-              heightMm: paper.heightMm,
               rotation: 0,
             }
           : o
@@ -411,15 +488,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     for (let i = 0; i < count; i++) {
       const newId = uuidv4();
       newIds.push(newId);
-      newObjects.push({
-        ...source,
-        id: newId,
-        xMm: source.xMm + (i + 1) * 5,
-        yMm: source.yMm + (i + 1) * 5,
-      });
+      newObjects.push({ ...source, id: newId });
     }
+    const paperD = PAPER_SIZES[state.paperSize];
+    const { placed } = placeIntoFreeSpots(state.objects, newObjects, paperD.widthMm, paperD.heightMm, state.marginEnabled ? state.marginMm : 0, state.spacingMm);
     set((s) => ({
-      objects: [...s.objects, ...newObjects],
+      objects: [...s.objects, ...placed],
       selectedObjectId: newIds[0] || null,
       selectedObjectIds: newIds,
     }));
@@ -444,17 +518,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       for (const source of targets) {
         const id = uuidv4();
         newIds.push(id);
-        newObjects.push({
-          ...source,
-          id,
-          xMm: source.xMm + (i + 1) * 5,
-          yMm: source.yMm + (i + 1) * 5,
-        });
+        newObjects.push({ ...source, id });
       }
     }
 
+    // Đặt bản sao vào chỗ trống thay vì chồng lệch 5mm (dễ tràn ra ngoài giấy)
+    const paperD = PAPER_SIZES[state.paperSize];
+    const { placed, outside } = placeIntoFreeSpots(state.objects, newObjects, paperD.widthMm, paperD.heightMm, state.marginEnabled ? state.marginMm : 0, state.spacingMm);
+    if (outside > 0) setTimeout(() => get().showToast(`⚠️ Hết chỗ trên giấy: ${outside} bản sao đang nằm chồng ở góc trên`), 0);
+
     set((s) => ({
-      objects: [...s.objects, ...newObjects],
+      objects: [...s.objects, ...placed],
       selectedObjectId: newIds[0] || null,
       selectedObjectIds: newIds,
     }));
@@ -492,13 +566,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     for (const src of state.clipboard) {
       const id = uuidv4();
       newIds.push(id);
-      newObjects.push({
-        ...src,
-        id,
-        xMm: src.xMm + offsetMm,
-        yMm: src.yMm + offsetMm,
-      });
+      newObjects.push({ ...src, id });
     }
+    const paperD = PAPER_SIZES[state.paperSize];
+    const placedRes = placeIntoFreeSpots(state.objects, newObjects, paperD.widthMm, paperD.heightMm, state.marginEnabled ? state.marginMm : 0, state.spacingMm);
+    newObjects.splice(0, newObjects.length, ...placedRes.placed);
 
     // Advance clipboard coordinates so consecutive pastes step outward
     const updatedClipboard = state.clipboard.map((c) => ({
@@ -588,6 +660,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       margin
     );
     set({ objects: result.objects });
+    if (result.overflow > 0) {
+      state.showToast(`⚠️ ${result.overflow} ảnh không vừa khổ ${state.paperSize}. Hãy bớt ảnh, giảm cỡ, giảm lề hoặc dùng A4.`);
+    }
   },
 
   autoFitSpacing: () => {
@@ -620,48 +695,61 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
     if (!target) return;
 
-    state.pushUndo();
     const paper = PAPER_SIZES[state.paperSize];
     const margin = state.marginEnabled ? state.marginMm : 0;
     const spacing = state.spacingMm;
-    const usableW = Math.max(10, paper.widthMm - 2 * margin);
-    const usableH = Math.max(10, paper.heightMm - 2 * margin);
+    const usableW = paper.widthMm - 2 * margin;
+    const usableH = paper.heightMm - 2 * margin;
 
-    const w = target.widthMm;
-    const h = target.heightMm;
+    // Thử cả hai hướng (giữ nguyên ảnh, chỉ xoay 90°) và chọn hướng xếp được nhiều ảnh hơn
+    const grid = (w: number, h: number) => {
+      const cols = Math.max(0, Math.floor((usableW + spacing) / (w + spacing)));
+      const rows = Math.max(0, Math.floor((usableH + spacing) / (h + spacing)));
+      return { cols, rows, n: cols * rows, w, h };
+    };
+    const base = normAngle(Math.round((target.rotation || 0) / 90) * 90) % 180 === 0 ? 0 : 90;
+    const upright = grid(target.widthMm, target.heightMm);
+    const turned = grid(target.heightMm, target.widthMm);
+    const useTurned = turned.n > upright.n;
+    const g = useTurned ? turned : upright;
+    const rotation = useTurned ? (base === 0 ? 90 : 0) : base;
+    const fp = footprint({ ...target, xMm: 0, yMm: 0, rotation });
 
-    const cols = Math.max(1, Math.floor((usableW + spacing) / (w + spacing)));
-    const rows = Math.max(1, Math.floor((usableH + spacing) / (h + spacing)));
-    const totalCount = cols * rows;
+    if (g.n === 0) {
+      state.showToast(`⚠️ Ảnh ${target.widthMm / 10}×${target.heightMm / 10} cm lớn hơn vùng in của khổ ${state.paperSize}`);
+      return;
+    }
 
-    const gridW = cols * w + (cols - 1) * spacing;
-    const gridH = rows * h + (rows - 1) * spacing;
+    const others = state.objects.length - 1;
+    if (others > 0 && !window.confirm(`Xếp kín giấy bằng ${g.n} ảnh "${target.fileName}" sẽ thay thế ${others} ảnh khác đang có trên giấy. Tiếp tục?`)) {
+      return;
+    }
+
+    state.pushUndo();
+    const gridW = g.cols * fp.w + (g.cols - 1) * spacing;
+    const gridH = g.rows * fp.h + (g.rows - 1) * spacing;
     const startX = margin + (usableW - gridW) / 2;
     const startY = margin + (usableH - gridH) / 2;
 
     const newObjects: PrintObject[] = [];
-    const newIds: string[] = [];
-
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < g.rows; r++) {
+      for (let c = 0; c < g.cols; c++) {
         const id = r === 0 && c === 0 ? target.id : uuidv4();
-        newIds.push(id);
         newObjects.push({
           ...target,
           id,
-          xMm: parseFloat((startX + c * (w + spacing)).toFixed(2)),
-          yMm: parseFloat((startY + r * (h + spacing)).toFixed(2)),
-          rotation: 0,
+          rotation,
+          ...positionForFootprint(target, rotation, startX + c * (fp.w + spacing), startY + r * (fp.h + spacing)),
         });
       }
     }
 
     set({
       objects: newObjects,
-      selectedObjectId: newIds[0],
-      selectedObjectIds: newIds,
+      selectedObjectId: newObjects[0].id,
+      selectedObjectIds: newObjects.map((o) => o.id),
     });
-    state.showToast(`✨ Đã xếp kín ${totalCount} ảnh (${cols}×${rows}) trên khổ ${state.paperSize}!`);
+    state.showToast(`✨ Đã xếp kín ${g.n} ảnh (${g.cols}×${g.rows}) trên khổ ${state.paperSize}!`);
   },
 
   // ---- Senior / Easy Mode ----
@@ -680,14 +768,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   // ---- Photoshop-style Align & Distribute ----
+  // Dùng khung bao thật (đã tính xoay) để căn; bản cũ dùng xMm+widthMm nên ảnh xoay bị lệch.
   alignObjects: (type) => {
     const state = get();
     if (state.objects.length === 0) return;
-    state.pushUndo();
     const paper = PAPER_SIZES[state.paperSize];
     const margin = state.marginEnabled ? state.marginMm : 0;
 
-    // Determine target objects (selected or all)
     let targets = state.objects;
     if (state.selectedObjectIds && state.selectedObjectIds.length > 0) {
       const selectedSet = new Set(state.selectedObjectIds);
@@ -696,76 +783,56 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       const found = state.objects.find((o) => o.id === state.selectedObjectId);
       if (found) targets = [found];
     }
-
     if (targets.length === 0) return;
+    state.pushUndo();
 
-    // Single object selected: align relative to page/margin
-    if (targets.length === 1) {
-      const obj = targets[0];
-      let newX = obj.xMm;
-      let newY = obj.yMm;
+    const fps = new Map(targets.map((o) => [o.id, footprint(o)]));
+    const shift = new Map<string, { dx: number; dy: number }>();
 
-      if (type === 'left') newX = margin;
-      if (type === 'center-h') newX = (paper.widthMm - obj.widthMm) / 2;
-      if (type === 'right') newX = paper.widthMm - margin - obj.widthMm;
-      if (type === 'top') newY = margin;
-      if (type === 'center-v') newY = (paper.heightMm - obj.heightMm) / 2;
-      if (type === 'bottom') newY = paper.heightMm - margin - obj.heightMm;
+    if (targets.length === 1 || type === 'center-paper') {
+      // Một ảnh: căn theo lề giấy. 'center-paper': đưa cả nhóm vào giữa giấy.
+      const all = [...fps.values()];
+      const minX = Math.min(...all.map((f) => f.x));
+      const minY = Math.min(...all.map((f) => f.y));
+      const maxX = Math.max(...all.map((f) => f.x + f.w));
+      const maxY = Math.max(...all.map((f) => f.y + f.h));
+      const bw = maxX - minX, bh = maxY - minY;
+      let dx = 0, dy = 0;
+      if (type === 'left') dx = margin - minX;
+      if (type === 'center-h') dx = (paper.widthMm - bw) / 2 - minX;
+      if (type === 'right') dx = paper.widthMm - margin - maxX;
+      if (type === 'top') dy = margin - minY;
+      if (type === 'center-v') dy = (paper.heightMm - bh) / 2 - minY;
+      if (type === 'bottom') dy = paper.heightMm - margin - maxY;
       if (type === 'center-paper') {
-        newX = (paper.widthMm - obj.widthMm) / 2;
-        newY = (paper.heightMm - obj.heightMm) / 2;
+        dx = (paper.widthMm - bw) / 2 - minX;
+        dy = (paper.heightMm - bh) / 2 - minY;
       }
-
-      set({
-        objects: state.objects.map((o) =>
-          o.id === obj.id
-            ? { ...o, xMm: Math.max(0, newX), yMm: Math.max(0, newY) }
-            : o
-        ),
+      targets.forEach((o) => shift.set(o.id, { dx, dy }));
+    } else {
+      const all = [...fps.values()];
+      const minX = Math.min(...all.map((f) => f.x));
+      const minY = Math.min(...all.map((f) => f.y));
+      const maxX = Math.max(...all.map((f) => f.x + f.w));
+      const maxY = Math.max(...all.map((f) => f.y + f.h));
+      const cX = (minX + maxX) / 2, cY = (minY + maxY) / 2;
+      targets.forEach((o) => {
+        const f = fps.get(o.id)!;
+        let dx = 0, dy = 0;
+        if (type === 'left') dx = minX - f.x;
+        if (type === 'right') dx = maxX - (f.x + f.w);
+        if (type === 'center-h') dx = cX - (f.x + f.w / 2);
+        if (type === 'top') dy = minY - f.y;
+        if (type === 'bottom') dy = maxY - (f.y + f.h);
+        if (type === 'center-v') dy = cY - (f.y + f.h / 2);
+        shift.set(o.id, { dx, dy });
       });
-      return;
     }
 
-    // Multiple objects: align relative to common bounding box
-    const minX = Math.min(...targets.map((o) => o.xMm));
-    const maxX = Math.max(...targets.map((o) => o.xMm + o.widthMm));
-    const minY = Math.min(...targets.map((o) => o.yMm));
-    const maxY = Math.max(...targets.map((o) => o.yMm + o.heightMm));
-    const centerX = (minX + maxX) / 2;
-    const centerY = (minY + maxY) / 2;
-
-    if (type === 'center-paper') {
-      const boxW = maxX - minX;
-      const boxH = maxY - minY;
-      const targetBoxX = (paper.widthMm - boxW) / 2;
-      const targetBoxY = (paper.heightMm - boxH) / 2;
-      const shiftX = targetBoxX - minX;
-      const shiftY = targetBoxY - minY;
-
-      const targetIds = new Set(targets.map((t) => t.id));
-      set({
-        objects: state.objects.map((o) =>
-          targetIds.has(o.id)
-            ? { ...o, xMm: Math.max(0, o.xMm + shiftX), yMm: Math.max(0, o.yMm + shiftY) }
-            : o
-        ),
-      });
-      return;
-    }
-
-    const targetIds = new Set(targets.map((t) => t.id));
     set({
       objects: state.objects.map((o) => {
-        if (!targetIds.has(o.id)) return o;
-        let x = o.xMm;
-        let y = o.yMm;
-        if (type === 'left') x = minX;
-        if (type === 'right') x = maxX - o.widthMm;
-        if (type === 'center-h') x = centerX - o.widthMm / 2;
-        if (type === 'top') y = minY;
-        if (type === 'bottom') y = maxY - o.heightMm;
-        if (type === 'center-v') y = centerY - o.heightMm / 2;
-        return { ...o, xMm: Math.max(0, x), yMm: Math.max(0, y) };
+        const d = shift.get(o.id);
+        return d ? { ...o, xMm: round2(o.xMm + d.dx), yMm: round2(o.yMm + d.dy) } : o;
       }),
     });
   },
@@ -776,95 +843,42 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (state.selectedObjectIds && state.selectedObjectIds.length > 0) {
       const selectedSet = new Set(state.selectedObjectIds);
       targets = state.objects.filter((o) => selectedSet.has(o.id));
-    } else if (state.selectedObjectId) {
-      const found = state.objects.find((o) => o.id === state.selectedObjectId);
-      if (found) targets = [found];
     }
-
     if (targets.length < 2) return;
     state.pushUndo();
 
-    if (targets.length === 2) {
-      const [first, second] =
-        axis === 'horizontal'
-          ? [...targets].sort((a, b) => a.xMm - b.xMm)
-          : [...targets].sort((a, b) => a.yMm - b.yMm);
+    const horiz = axis === 'horizontal';
+    const items = targets
+      .map((o) => ({ o, f: footprint(o) }))
+      .sort((a, b) => (horiz ? a.f.x - b.f.x : a.f.y - b.f.y));
+    const pos = (f: { x: number; y: number }) => (horiz ? f.x : f.y);
+    const len = (f: { w: number; h: number }) => (horiz ? f.w : f.h);
 
-      if (axis === 'horizontal') {
-        const newX = first.xMm + first.widthMm + state.spacingMm;
-        set({
-          objects: state.objects.map((o) =>
-            o.id === second.id ? { ...o, xMm: newX } : o
-          ),
-        });
-      } else {
-        const newY = first.yMm + first.heightMm + state.spacingMm;
-        set({
-          objects: state.objects.map((o) =>
-            o.id === second.id ? { ...o, yMm: newY } : o
-          ),
-        });
-      }
-      return;
+    // 2 ảnh: đặt ảnh sau cách ảnh trước đúng "khoảng cách" đã chọn.
+    // >2 ảnh: giữ ảnh đầu/cuối, chia đều khoảng trống ở giữa.
+    let gap = state.spacingMm;
+    if (items.length > 2) {
+      const first = items[0].f, last = items[items.length - 1].f;
+      const span = pos(last) + len(last) - pos(first);
+      const total = items.reduce((sum, it) => sum + len(it.f), 0);
+      gap = Math.max(0, (span - total) / (items.length - 1));
     }
 
-    if (axis === 'horizontal') {
-      const sorted = [...targets].sort((a, b) => a.xMm - b.xMm);
-      const first = sorted[0];
-      const last = sorted[sorted.length - 1];
-      const totalSpan = last.xMm - (first.xMm + first.widthMm);
-      const intermediateTotalW = sorted
-        .slice(1, -1)
-        .reduce((sum, o) => sum + o.widthMm, 0);
-      const gap = Math.max(
-        0,
-        (totalSpan - intermediateTotalW) / (sorted.length - 1)
-      );
-
-      let currentX = first.xMm + first.widthMm + gap;
-      const posMap = new Map<string, number>();
-      posMap.set(first.id, first.xMm);
-      posMap.set(last.id, last.xMm);
-
-      for (let i = 1; i < sorted.length - 1; i++) {
-        posMap.set(sorted[i].id, currentX);
-        currentX += sorted[i].widthMm + gap;
-      }
-
-      set({
-        objects: state.objects.map((o) =>
-          posMap.has(o.id) ? { ...o, xMm: posMap.get(o.id)! } : o
-        ),
-      });
-    } else {
-      const sorted = [...targets].sort((a, b) => a.yMm - b.yMm);
-      const first = sorted[0];
-      const last = sorted[sorted.length - 1];
-      const totalSpan = last.yMm - (first.yMm + first.heightMm);
-      const intermediateTotalH = sorted
-        .slice(1, -1)
-        .reduce((sum, o) => sum + o.heightMm, 0);
-      const gap = Math.max(
-        0,
-        (totalSpan - intermediateTotalH) / (sorted.length - 1)
-      );
-
-      let currentY = first.yMm + first.heightMm + gap;
-      const posMap = new Map<string, number>();
-      posMap.set(first.id, first.yMm);
-      posMap.set(last.id, last.yMm);
-
-      for (let i = 1; i < sorted.length - 1; i++) {
-        posMap.set(sorted[i].id, currentY);
-        currentY += sorted[i].heightMm + gap;
-      }
-
-      set({
-        objects: state.objects.map((o) =>
-          posMap.has(o.id) ? { ...o, yMm: posMap.get(o.id)! } : o
-        ),
-      });
+    const shift = new Map<string, number>();
+    let cursor = pos(items[0].f) + len(items[0].f) + gap;
+    for (let i = 1; i < items.length; i++) {
+      const it = items[i];
+      shift.set(it.o.id, cursor - pos(it.f));
+      cursor += len(it.f) + gap;
     }
+
+    set({
+      objects: state.objects.map((o) => {
+        const d = shift.get(o.id);
+        if (d === undefined) return o;
+        return horiz ? { ...o, xMm: round2(o.xMm + d) } : { ...o, yMm: round2(o.yMm + d) };
+      }),
+    });
   },
 
   // ---- Snap ----
@@ -905,7 +919,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   pushUndo: () => {
     const { objects, paperSize } = get();
     set((s) => ({
-      undoStack: [...s.undoStack.slice(-50), { objects: JSON.parse(JSON.stringify(objects)), paperSize }],
+      // Ảnh trong store là bất biến (luôn tạo object mới khi sửa) nên chỉ cần sao chép mảng.
+      // Bản cũ JSON.stringify toàn bộ ảnh base64 mỗi lần => giật/lag, tốn hàng GB RAM.
+      undoStack: [...s.undoStack.slice(-50), { objects: [...objects], paperSize }],
       redoStack: [],
     }));
   },
@@ -916,9 +932,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const prev = undoStack[undoStack.length - 1];
     set({
       undoStack: undoStack.slice(0, -1),
-      redoStack: [...get().redoStack, { objects: JSON.parse(JSON.stringify(objects)), paperSize }],
+      redoStack: [...get().redoStack, { objects: [...objects], paperSize }],
       objects: prev.objects,
       paperSize: prev.paperSize,
+      ...keepValidSelection(get(), prev.objects),
     });
   },
 
@@ -928,9 +945,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const next = redoStack[redoStack.length - 1];
     set({
       redoStack: redoStack.slice(0, -1),
-      undoStack: [...get().undoStack, { objects: JSON.parse(JSON.stringify(objects)), paperSize }],
+      undoStack: [...get().undoStack, { objects: [...objects], paperSize }],
       objects: next.objects,
       paperSize: next.paperSize,
+      ...keepValidSelection(get(), next.objects),
     });
   },
 
@@ -1011,7 +1029,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
     set({
       paperSize: 'A4',
-      unit: 'cm',
+      unit: 'mm',
       borderEnabled: true,
       borderWidthMm: 0.25,
       borderColor: '#000000',
@@ -1065,12 +1083,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       set({
         paperSize: data.paperSize || 'A4',
         marginEnabled: data.marginEnabled ?? true,
-        marginMm: data.marginMm ?? 3,
+        marginMm: data.marginMm ?? 5,
         borderEnabled: data.borderEnabled ?? true,
         borderWidthMm: data.borderWidthMm ?? 0.25,
         borderColor: data.borderColor ?? '#000000',
         spacingMm: data.spacingMm ?? 2,
-        objects: data.objects,
+        objects: data.objects.filter((o: PrintObject) => o && o.sourceImageDataUrl && o.widthMm > 0 && o.heightMm > 0)
+          .map((o: PrintObject) => ({ ...o, id: o.id || uuidv4(), crop: o.crop || { x: 0, y: 0, width: 1, height: 1 }, rotation: o.rotation || 0 })),
         selectedObjectId: null,
         selectedObjectIds: [],
       });

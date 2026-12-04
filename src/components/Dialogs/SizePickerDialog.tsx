@@ -14,8 +14,7 @@ import './Dialogs.css';
 export function SizePickerDialog() {
   const pendingImages = useProjectStore((s) => s.pendingImages);
   const closeSizePicker = useProjectStore((s) => s.closeSizePicker);
-  const addObject = useProjectStore((s) => s.addObject);
-  const runAutoLayout = useProjectStore((s) => s.runAutoLayout);
+  const addObjects = useProjectStore((s) => s.addObjects);
   const setLastUsedSize = useProjectStore((s) => s.setLastUsedSize);
   const lastUsedSize = useProjectStore((s) => s.lastUsedSize);
   const openCropEditor = useProjectStore((s) => s.openCropEditor);
@@ -305,7 +304,7 @@ export function SizePickerDialog() {
   const handleApply = (openEditorModal = false) => {
     setLastUsedSize({ widthMm: printWidthMm, heightMm: printHeightMm });
 
-    let lastCreatedId: string | null = null;
+    const toAdd: Parameters<typeof addObjects>[0] = [];
 
     // Effective dimensions per mode
     const effectiveWidthMm = printWidthMm;
@@ -317,39 +316,52 @@ export function SizePickerDialog() {
       // For any other pending image, calculate centered crop for that image
       const imgR = img.width / img.height;
       let finalCrop: CropData = activeCrop;
+      let frameW = effectiveWidthMm;
+      let frameH = effectiveHeightMm;
 
       if (fitMode === 'fit') {
         finalCrop = { x: 0, y: 0, width: 1, height: 1 };
       } else if (img !== activeImg) {
-        if (imgR >= targetRatio) {
-          const wFrac = targetRatio / imgR;
+        // Ảnh khác (không phải ảnh đang xem): khung tự xoay theo hướng của chính ảnh đó
+        // để ảnh ngang không bị cắt mất nửa khi khung đang dọc (và ngược lại).
+        const frameLandscape = frameW > frameH;
+        if (frameW !== frameH && Math.abs(imgR - 1) > 0.02 && (imgR > 1) !== frameLandscape) {
+          [frameW, frameH] = [frameH, frameW];
+        }
+        const ratio = frameW / frameH;
+        if (imgR >= ratio) {
+          const wFrac = ratio / imgR;
           finalCrop = { x: (1 - wFrac) / 2, y: 0, width: wFrac, height: 1 };
         } else {
-          const hFrac = imgR / targetRatio;
+          const hFrac = imgR / ratio;
           finalCrop = { x: 0, y: (1 - hFrac) / 2, width: 1, height: hFrac };
         }
       }
 
+      // Chế độ "giữ trọn ảnh": mỗi ảnh tự tính chiều cao theo tỉ lệ RIÊNG của nó
+      // (bản cũ dùng tỉ lệ của ảnh đang xem cho mọi ảnh => các ảnh khác bị méo).
+      const heightForThis = fitMode === 'fit' ? Math.round((effectiveWidthMm / imgR) * 10) / 10 : frameH;
+
       for (let i = 0; i < copies; i++) {
-        const id = addObject({
+        toAdd.push({
           type: 'image',
           sourceImageDataUrl: img.dataUrl,
           originalWidthPx: img.width,
           originalHeightPx: img.height,
           fileName: img.fileName,
-          widthMm: effectiveWidthMm,
-          heightMm: effectiveHeightMm,
-          xMm: 10 + i * 4,
-          yMm: 10 + i * 4,
+          widthMm: fitMode === 'fit' ? effectiveWidthMm : frameW,
+          heightMm: heightForThis,
+          xMm: 0,
+          yMm: 0,
           rotation: 0,
           crop: finalCrop,
           color: DEFAULT_COLOR,
         });
-        lastCreatedId = id;
       }
     });
 
-    runAutoLayout();
+    const ids = addObjects(toAdd);
+    const lastCreatedId = ids[ids.length - 1] || null;
     closeSizePicker();
 
     if (openEditorModal && lastCreatedId && pendingImages.length === 1) {

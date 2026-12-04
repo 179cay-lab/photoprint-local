@@ -4,7 +4,7 @@
 
 import { useRef, useCallback } from 'react';
 import { useProjectStore } from '../../store/useProjectStore';
-import { loadImageFile, isAcceptedImage } from '../../utils/image';
+import { loadImageFiles } from '../../utils/image';
 import { SIZE_PRESETS, ACCEPTED_EXTENSIONS } from '../../constants/paper';
 import { cmToMm } from '../../utils/units';
 import './Sidebar.css';
@@ -16,8 +16,7 @@ export function LeftSidebar() {
   const objects = useProjectStore((s) => s.objects);
   const selectedObjectId = useProjectStore((s) => s.selectedObjectId);
   const selectedObjectIds = useProjectStore((s) => s.selectedObjectIds);
-  const updateObject = useProjectStore((s) => s.updateObject);
-  const pushUndo = useProjectStore((s) => s.pushUndo);
+  const resizeObjects = useProjectStore((s) => s.resizeObjects);
   const showToast = useProjectStore((s) => s.showToast);
   const runAutoLayout = useProjectStore((s) => s.runAutoLayout);
   const fillPaper = useProjectStore((s) => s.fillPaper);
@@ -34,19 +33,12 @@ export function LeftSidebar() {
 
   const handleFiles = useCallback(
     async (files: FileList | File[]) => {
-      const imageFiles = Array.from(files).filter(isAcceptedImage);
-      if (imageFiles.length === 0) return;
-
-      const loaded = await Promise.all(
-        imageFiles.map(async (f) => {
-          const result = await loadImageFile(f);
-          return { ...result, fileName: f.name };
-        })
-      );
-
+      const { loaded, failed } = await loadImageFiles(Array.from(files));
+      if (failed.length > 0) showToast(`⚠️ Bỏ qua ${failed.length} file không mở được (chỉ nhận JPG, PNG, WEBP): ${failed.join(', ')}`);
+      if (loaded.length === 0) return;
       openSizePicker(loaded);
     },
-    [openSizePicker]
+    [openSizePicker, showToast]
   );
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -75,12 +67,8 @@ export function LeftSidebar() {
   /** Click preset → if object(s) selected, resize them immediately; if none selected, open file picker */
   const handlePresetClick = (preset: typeof SIZE_PRESETS[number]) => {
     if (targetIds.length > 0) {
-      pushUndo();
-      const widthMm = cmToMm(preset.widthCm);
-      const heightMm = cmToMm(preset.heightCm);
-      targetIds.forEach((id) => {
-        updateObject(id, { widthMm, heightMm });
-      });
+      // Cắt lại ảnh cho đúng tỉ lệ mới (không kéo méo) và giữ hướng ngang/dọc hiện tại của từng ảnh
+      resizeObjects(targetIds, cmToMm(preset.widthCm), cmToMm(preset.heightCm), { keepOrientation: true });
       showToast(
         targetIds.length === 1
           ? `Đã đổi cỡ ảnh thành ${preset.label} cm`

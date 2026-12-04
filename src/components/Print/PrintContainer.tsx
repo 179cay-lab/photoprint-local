@@ -55,7 +55,6 @@ export function PrintContainer() {
                 height: `${obj.heightMm}mm`,
                 transform: `rotate(${obj.rotation}deg)`,
                 transformOrigin: 'top left',
-                border: hasBorder ? `${borderWidthMm}mm solid ${borderColor}` : undefined,
                 boxSizing: 'border-box',
               }}
             >
@@ -71,6 +70,17 @@ export function PrintContainer() {
                   filter: filterCSS,
                 }}
               />
+              {hasBorder && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    border: `${borderWidthMm}mm solid ${borderColor}`,
+                    boxSizing: 'border-box',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
             </div>
           );
         })}

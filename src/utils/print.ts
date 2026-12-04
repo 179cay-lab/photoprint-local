@@ -4,7 +4,7 @@
 
 import { PAPER_SIZES } from '../constants/paper';
 import type { PaperSizeType } from '../types';
-import { colorDataToCSSFilter } from './color';
+import { colorDataToCSSFilter, toneFiltersSvg } from './color';
 import { useProjectStore } from '../store/useProjectStore';
 
 /**
@@ -78,9 +78,11 @@ export function triggerPrint(): void {
       const imgTopPct = -(cropY / cropH) * 100;
 
       const filterCSS = colorDataToCSSFilter(obj.color);
-      const borderCSS =
+      // Viền vẽ ĐÈ lên mép ảnh (lớp phủ) để ảnh vẫn đúng kích thước; bản cũ đặt border lên khung
+      // nên ảnh bị co vào trong đúng bằng độ dày viền.
+      const borderHtml =
         borderEnabled && borderWidthMm > 0
-          ? `border: ${borderWidthMm}mm solid ${borderColor}; box-sizing: border-box;`
+          ? `<div style="position:absolute;inset:0;border:${borderWidthMm}mm solid ${borderColor};box-sizing:border-box;pointer-events:none"></div>`
           : '';
 
       return `
@@ -91,7 +93,6 @@ export function triggerPrint(): void {
           height: ${obj.heightMm}mm;
           transform: rotate(${obj.rotation}deg);
           transform-origin: top left;
-          ${borderCSS}
         ">
           <img
             src="${obj.sourceImageDataUrl}"
@@ -105,6 +106,7 @@ export function triggerPrint(): void {
               filter: ${filterCSS};
             "
           />
+          ${borderHtml}
         </div>
       `;
     })
@@ -164,6 +166,7 @@ export function triggerPrint(): void {
   </style>
 </head>
 <body>
+  ${toneFiltersSvg(objects.map((o) => o.color))}
   <div class="print-page">
     ${itemsHtml}
   </div>
