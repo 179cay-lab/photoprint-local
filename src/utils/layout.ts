@@ -108,3 +108,80 @@ export function calculateOptimalSpacing(
 
   return Math.max(0, Math.round(optimal * 10) / 10);
 }
+
+type Box = { id: string; x: number; y: number; w: number; h: number };
+
+/**
+ * "Dàn đều" kiểu Photoshop nhưng theo TỪNG HÀNG (ngang) hoặc TỪNG CỘT (dọc).
+ * Bản cũ dồn mọi ảnh đã chọn vào một hàng -> ảnh ở hàng dưới bị đẩy ra ngoài giấy ("mất ảnh").
+ *  - Ảnh chồng ≥ 50% theo chiều kia với mọi ảnh trong hàng/cột thì được coi là cùng hàng/cột.
+ *  - ≥3 ảnh: giữ ảnh đầu & cuối, chia đều khoảng trống ở giữa.
+ *  - 2 ảnh, hoặc ảnh đang chồng lên nhau: đặt cách nhau đúng `spacingMm`.
+ *  - Không bao giờ đẩy ảnh ra ngoài lề giấy.
+ * Trả về độ dời (mm) theo trục đang dàn cho từng ảnh.
+ */
+export function distributeInLines(
+  boxes: Box[],
+  axis: 'horizontal' | 'vertical',
+  spacingMm: number,
+  paperW: number,
+  paperH: number,
+  marginMm: number
+): { shifts: Map<string, number>; lines: number } {
+  const H = axis === 'horizontal';
+  const pos = (b: Box) => (H ? b.x : b.y);
+  const len = (b: Box) => (H ? b.w : b.h);
+  const cpos = (b: Box) => (H ? b.y : b.x);
+  const clen = (b: Box) => (H ? b.h : b.w);
+  const lo = marginMm;
+  const hi = (H ? paperW : paperH) - marginMm;
+
+  // Gom hàng/cột: một ảnh chỉ vào hàng nếu chồng ≥ 50% (theo chiều kia) với MỌI ảnh trong hàng đó,
+  // để một ảnh to/nằm ngang không "nối" hai hàng khác nhau lại với nhau.
+  const ov = (p: Box, q: Box) => {
+    const o = Math.min(cpos(p) + clen(p), cpos(q) + clen(q)) - Math.max(cpos(p), cpos(q));
+    return o / Math.min(clen(p), clen(q));
+  };
+  const sorted = [...boxes].sort((a, b) => cpos(a) - cpos(b));
+  const lines: { items: Box[] }[] = [];
+  for (const bx of sorted) {
+    let best: { items: Box[] } | null = null;
+    let bestScore = 0;
+    for (const l of lines) {
+      const score = Math.min(...l.items.map((it) => ov(bx, it)));
+      if (score >= 0.5 && score > bestScore) { best = l; bestScore = score; }
+    }
+    if (best) best.items.push(bx);
+    else lines.push({ items: [bx] });
+  }
+
+  const shifts = new Map<string, number>();
+  let used = 0;
+  for (const line of lines) {
+    const items = line.items.sort((a, b) => pos(a) - pos(b));
+    if (items.length < 2) continue;
+    used++;
+    const n = items.length;
+    const total = items.reduce((s, it) => s + len(it), 0);
+    const first = items[0], last = items[n - 1];
+    let start = pos(first);
+    let gap = spacingMm;
+    if (n > 2) {
+      const free = pos(last) + len(last) - pos(first) - total;
+      if (free >= 0) gap = free / (n - 1);
+    }
+    // Không vừa giấy -> thu khoảng cách, rồi kéo cả hàng vào trong lề
+    const usable = hi - lo;
+    if (total + gap * (n - 1) > usable) gap = Math.max(0, (usable - total) / (n - 1));
+    const width = total + gap * (n - 1);
+    if (start + width > hi) start = hi - width;
+    if (start < lo) start = lo;
+
+    let cur = start;
+    for (const it of items) {
+      shifts.set(it.id, cur - pos(it));
+      cur += len(it) + gap;
+    }
+  }
+  return { shifts, lines: used };
+}

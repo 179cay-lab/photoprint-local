@@ -10,7 +10,7 @@ import type {
   UnitType,
 } from '../types';
 import { PAPER_SIZES, DEFAULT_SPACING_MM } from '../constants/paper';
-import { autoLayout, calculateOptimalSpacing } from '../utils/layout';
+import { autoLayout, calculateOptimalSpacing, distributeInLines } from '../utils/layout';
 import { getRotatedPositionAroundCenter } from '../utils/geometry';
 import { findFreeSpot, footprint, keepOrientation, normAngle, positionForFootprint, resizeWithCrop, round2 } from '../utils/crop';
 
@@ -840,42 +840,30 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   distributeObjects: (axis) => {
     const state = get();
     let targets = state.objects;
-    if (state.selectedObjectIds && state.selectedObjectIds.length > 0) {
+    if (state.selectedObjectIds && state.selectedObjectIds.length > 1) {
       const selectedSet = new Set(state.selectedObjectIds);
       targets = state.objects.filter((o) => selectedSet.has(o.id));
     }
-    if (targets.length < 2) return;
+    if (targets.length < 2) {
+      state.showToast('Cần ít nhất 2 ảnh để dàn đều');
+      return;
+    }
+
+    const paper = PAPER_SIZES[state.paperSize];
+    const margin = state.marginEnabled ? state.marginMm : 0;
+    const boxes = targets.map((o) => ({ id: o.id, ...footprint(o) }));
+    const { shifts, lines } = distributeInLines(boxes, axis, state.spacingMm, paper.widthMm, paper.heightMm, margin);
+    if (lines === 0) {
+      state.showToast(axis === 'horizontal' ? 'Các ảnh không nằm cùng hàng để dàn ngang' : 'Các ảnh không nằm cùng cột để dàn dọc');
+      return;
+    }
+
     state.pushUndo();
-
     const horiz = axis === 'horizontal';
-    const items = targets
-      .map((o) => ({ o, f: footprint(o) }))
-      .sort((a, b) => (horiz ? a.f.x - b.f.x : a.f.y - b.f.y));
-    const pos = (f: { x: number; y: number }) => (horiz ? f.x : f.y);
-    const len = (f: { w: number; h: number }) => (horiz ? f.w : f.h);
-
-    // 2 ảnh: đặt ảnh sau cách ảnh trước đúng "khoảng cách" đã chọn.
-    // >2 ảnh: giữ ảnh đầu/cuối, chia đều khoảng trống ở giữa.
-    let gap = state.spacingMm;
-    if (items.length > 2) {
-      const first = items[0].f, last = items[items.length - 1].f;
-      const span = pos(last) + len(last) - pos(first);
-      const total = items.reduce((sum, it) => sum + len(it.f), 0);
-      gap = Math.max(0, (span - total) / (items.length - 1));
-    }
-
-    const shift = new Map<string, number>();
-    let cursor = pos(items[0].f) + len(items[0].f) + gap;
-    for (let i = 1; i < items.length; i++) {
-      const it = items[i];
-      shift.set(it.o.id, cursor - pos(it.f));
-      cursor += len(it.f) + gap;
-    }
-
     set({
       objects: state.objects.map((o) => {
-        const d = shift.get(o.id);
-        if (d === undefined) return o;
+        const d = shifts.get(o.id);
+        if (!d) return o;
         return horiz ? { ...o, xMm: round2(o.xMm + d) } : { ...o, yMm: round2(o.yMm + d) };
       }),
     });

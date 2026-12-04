@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useProjectStore } from '../../store/useProjectStore';
 import type { PaperSizeType, UpdateStatusData } from '../../types';
 import { triggerPrint } from '../../utils/print';
+import { IdCardDialog } from '../Dialogs/IdCardDialog';
 import './Header.css';
 
 export function Header() {
@@ -113,6 +114,7 @@ export function Header() {
   const toggleEasyMode = useProjectStore((s) => s.toggleEasyMode);
 
   const [showGuide, setShowGuide] = useState<boolean>(false);
+  const [showIdCard, setShowIdCard] = useState<boolean>(false);
 
   // Sync body class for easyMode on initial load
   useEffect(() => {
@@ -212,6 +214,16 @@ export function Header() {
         >
           🖨️ In
         </button>
+
+        {/* In CCCD / GPLX */}
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => setShowIdCard(true)}
+          title="In CCCD / Giấy phép lái xe: tự bắt góc, nắn phẳng, khử bóng, in đúng kích thước thẻ"
+        >
+          🪪 In thẻ
+        </button>
       </div>
 
       <div className="header-right" style={{ gap: '6px' }}>
@@ -271,6 +283,7 @@ export function Header() {
       </div>
 
       {/* Senior-Friendly Quick Guide Modal */}
+      {showIdCard && <IdCardDialog onClose={() => setShowIdCard(false)} />}
       {showGuide && (
         <div className="modal-overlay" onClick={() => setShowGuide(false)}>
           <div className="modal-card" style={{ maxWidth: '520px' }} onClick={(e) => e.stopPropagation()}>
