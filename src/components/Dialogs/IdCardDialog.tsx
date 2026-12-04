@@ -71,8 +71,9 @@ export function IdCardDialog({ onClose }: { onClose: () => void }) {
       setSides((s) => ({ ...s, [side]: { img, corners, found, preview: null } }));
       setActive(side);
       if (!found) showToast('Chưa tự bắt được thẻ — kéo 4 chấm vào đúng 4 góc');
-    } catch {
-      showToast('Không đọc được ảnh');
+    } catch (err) {
+      console.error('[idcard] load failed', err);
+      showToast(`Không xử lý được ảnh: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setBusy(null);
     }

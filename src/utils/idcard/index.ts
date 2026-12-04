@@ -2,6 +2,7 @@
 // In CCCD / GPLX: tải OpenCV (lười), dò góc, nắn phẳng, lọc ảnh, in
 // ============================================================
 
+import opencvUrl from '@techstark/opencv-js/dist/opencv.js?url';
 import { detectCard, warpCard, enhanceCard, CARD_W_MM, CARD_H_MM, CARD_R_MM } from './detect';
 
 export { CARD_W_MM, CARD_H_MM, CARD_R_MM };
@@ -10,28 +11,56 @@ export type CardFilter = 'none' | 'auto' | 'sharp' | 'bw';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type CV = any;
-let cvPromise: Promise<CV> | null = null;
+let cvPromise: Promise<{ cv: CV }> | null = null;
 
-/** OpenCV.js (~10 MB) chỉ tải khi mở chức năng in thẻ. */
-export function loadCv(): Promise<CV> {
+/**
+ * OpenCV.js (~13 MB) tải như một <script> riêng, chỉ khi mở chức năng in thẻ.
+ * KHÔNG import() qua bộ đóng gói: bản build bọc gói CommonJS này thành đối tượng có `then`,
+ * khiến import() lỗi "Promise.prototype.then called on incompatible receiver".
+ * Cũng vì cv có `then`, luôn bọc trong { cv } thay vì resolve thẳng.
+ */
+function loadCvBox(): Promise<{ cv: CV }> {
   if (!cvPromise) {
-    cvPromise = import('@techstark/opencv-js').then(
-      (mod) =>
-        new Promise<CV>((resolve) => {
-          const m = (mod as { default?: CV }).default ?? mod;
-          if (m.Mat) return resolve(m);
-          if (typeof m.then === 'function') {
-            m.then((cv: CV) => {
-              delete cv.then; // tránh promise tự resolve vòng lặp
-              resolve(cv);
-            });
-          } else {
-            m.onRuntimeInitialized = () => resolve(m);
-          }
-        })
-    );
+    cvPromise = new Promise<{ cv: CV }>((resolve, reject) => {
+      const w = window as unknown as { cv?: CV };
+      let settled = false;
+      const done = (cv: CV) => { if (!settled) { settled = true; resolve({ cv }); } };
+      const fail = (msg: string) => { if (!settled) { settled = true; reject(new Error(msg)); } };
+      const watch = () => {
+        const g = w.cv;
+        if (!g) return fail('Không nạp được OpenCV');
+        if (g.Mat) return done(g);
+        if (typeof g.then === 'function') {
+          try {
+            g.then((m: CV) => done(m && m.Mat ? m : g), (e: unknown) => fail(`OpenCV lỗi khởi động: ${e instanceof Error ? e.message : String(e)}`));
+          } catch { /* chờ bằng vòng kiểm tra bên dưới */ }
+        }
+        const started = Date.now();
+        const iv = setInterval(() => {
+          const cur = w.cv;
+          if (cur && cur.Mat) { clearInterval(iv); done(cur); }
+          else if (settled) clearInterval(iv);
+          else if (Date.now() - started > 60000) { clearInterval(iv); fail('Bộ xử lý ảnh khởi động quá lâu'); }
+        }, 50);
+      };
+      if (w.cv) return watch();
+      const script = document.createElement('script');
+      // opencv.js nhúng WebAssembly dạng chuỗi UTF-8: phải khai báo bảng mã, nếu không (file://, máy chủ không gửi charset)
+      // trình duyệt đọc sai byte -> "WebAssembly CompileError: unknown type form"
+      script.charset = 'utf-8';
+      script.src = opencvUrl;
+      script.async = true;
+      script.onload = watch;
+      script.onerror = () => fail('Không tải được file opencv.js');
+      document.head.appendChild(script);
+    });
+    cvPromise.catch(() => { cvPromise = null; });
   }
   return cvPromise;
+}
+
+export async function loadCv(): Promise<void> {
+  await loadCvBox();
 }
 
 /** Đọc điểm ảnh qua canvas (cv.imread trên trình duyệt cho dữ liệu khác, làm dò cạnh sai). */
@@ -55,7 +84,7 @@ export function loadImg(src: string): Promise<HTMLImageElement> {
 
 /** 4 góc TL, TR, BR, BL theo pixel ảnh; không tìm thấy thì trả khung mặc định giữa ảnh. */
 export async function detectCorners(img: HTMLImageElement): Promise<{ corners: Pt[]; found: boolean }> {
-  const cv = await loadCv();
+  const { cv } = await loadCvBox();
   const src = readMat(cv, img);
   try {
     const r = detectCard(cv, src);
@@ -81,7 +110,7 @@ export async function renderCard(
   corners: Pt[],
   opts: { filter: CardFilter; padMm: number; pxPerMm: number }
 ): Promise<HTMLCanvasElement> {
-  const cv = await loadCv();
+  const { cv } = await loadCvBox();
   const src = readMat(cv, img);
   const warped = warpCard(cv, src, corners, opts.pxPerMm, opts.padMm);
   src.delete();
