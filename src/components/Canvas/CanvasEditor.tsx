@@ -100,14 +100,18 @@ export function CanvasEditor() {
   useEffect(() => {
     if (!canvasRef.current) return;
 
+    // Zoom bằng viewport của Fabric (không dùng CSS scale): lớp bắt chuột của Fabric
+    // chỉ chép style 1 lần lúc tạo, nên CSS scale làm lệch tay nắm góc khi đổi zoom.
+    const z0 = useProjectStore.getState().zoom || 1;
     const canvas = new Canvas(canvasRef.current, {
-      width: canvasWidthPx,
-      height: canvasHeightPx,
+      width: canvasWidthPx * z0,
+      height: canvasHeightPx * z0,
       backgroundColor: '#ffffff',
       selection: true,
       preserveObjectStacking: true,
     });
 
+    canvas.setZoom(z0);
     fabricRef.current = canvas;
     pendingRef.current.clear();
 
@@ -170,6 +174,17 @@ export function CanvasEditor() {
       fabricRef.current = null;
     };
   }, [paperSize]); // Re-init when paper size changes
+
+  // Đổi zoom: co giãn kích thước canvas + viewport, toạ độ ảnh (px theo mm) giữ nguyên
+  useEffect(() => {
+    const canvas = fabricRef.current;
+    if (!canvas) return;
+    canvas.setDimensions({ width: canvasWidthPx * zoom, height: canvasHeightPx * zoom });
+    canvas.setZoom(zoom);
+    canvas.getObjects().forEach((o) => o.setCoords());
+    canvas.getActiveObject()?.setCoords();
+    canvas.requestRenderAll();
+  }, [zoom, canvasWidthPx, canvasHeightPx]);
 
   // Sync objects, sizes, crops, borders, and controls to Fabric canvas
   useEffect(() => {
@@ -248,7 +263,8 @@ export function CanvasEditor() {
           lockUniScaling: lockRatio,
           cornerColor: '#2563eb',
           cornerStrokeColor: '#ffffff',
-          cornerSize: 11,
+          cornerSize: 12,
+          touchCornerSize: 28,
           cornerStyle: 'rect',
           transparentCorners: false,
           borderColor: '#2563eb',
@@ -532,13 +548,7 @@ export function CanvasEditor() {
               height: canvasHeightPx * zoom,
             }}
           >
-            <canvas
-              ref={canvasRef}
-              style={{
-                transform: `scale(${zoom})`,
-                transformOrigin: 'top left',
-              }}
-            />
+            <canvas ref={canvasRef} />
 
             {/* Safe Margin Guide Line */}
             {marginEnabled && marginMm > 0 && (

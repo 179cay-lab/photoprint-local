@@ -125,6 +125,33 @@ export function SizePickerDialog() {
 
   const [lockRatio, setLockRatio] = useState<boolean>(false);
 
+  // "Giữ trọn ảnh": khung người dùng chọn (vd 10×15) là KHUNG CHỨA; ảnh nằm trọn trong khung,
+  // tự xoay khung theo hướng ảnh, 1 cạnh khớp đúng khung, cạnh kia tự tính theo tỉ lệ ảnh.
+  const [fitBox, setFitBox] = useState<{ w: number; h: number }>({ w: initialW, h: initialH });
+  const containCm = (boxW: number, boxH: number, r: number) => {
+    const long = Math.max(boxW, boxH);
+    const short = Math.min(boxW, boxH);
+    const W = r >= 1 ? long : short;
+    const H = r >= 1 ? short : long;
+    const w = r >= W / H ? W : H * r;
+    const h = r >= W / H ? W / r : H;
+    return { w: Math.round(w * 100) / 100, h: Math.round(h * 100) / 100 };
+  };
+  const applyFit = (boxW: number, boxH: number, r = imgRatio) => {
+    setFitBox({ w: boxW, h: boxH });
+    const { w, h } = containCm(boxW, boxH, r);
+    setWidthCm(w);
+    setHeightCm(h);
+    setWidthInput(String(w));
+    setHeightInput(String(h));
+  };
+
+  // Đổi ảnh đang xem trong chế độ giữ trọn: tính lại theo tỉ lệ ảnh đó
+  useEffect(() => {
+    if (fitMode === 'fit') applyFit(fitBox.w, fitBox.h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedImageIdx]);
+
   // Reset / center crop whenever preset or mode changes
   const resetCropToCenter = useCallback(() => {
     const { baseW, baseH } = getBaseCropDimensions();
@@ -145,15 +172,17 @@ export function SizePickerDialog() {
     const val = parseFloat(valStr);
     if (!isNaN(val) && val > 0) {
       setWidthCm(val);
-      if (lockRatio) {
+      if (fitMode === 'fit') {
+        const calcH = Math.round((val / imgRatio) * 100) / 100;
+        setHeightCm(calcH);
+        setHeightInput(String(calcH));
+        setFitBox({ w: val, h: calcH });
+      } else if (lockRatio) {
         // Chỉ khi người dùng chủ động bật "Khóa tỷ lệ"
         const currentRatio = widthCm > 0 && heightCm > 0 ? widthCm / heightCm : imgRatio;
         const calcH = parseFloat((val / currentRatio).toFixed(1));
         setHeightCm(calcH);
         setHeightInput(String(calcH));
-      } else {
-        // Chế độ Free Size: luôn đặt fitMode = 'fill' để tự do crop theo kích thước nhập
-        if (fitMode !== 'fill') setFitMode('fill');
       }
     }
   };
@@ -173,15 +202,17 @@ export function SizePickerDialog() {
     const val = parseFloat(valStr);
     if (!isNaN(val) && val > 0) {
       setHeightCm(val);
-      if (lockRatio) {
+      if (fitMode === 'fit') {
+        const calcW = Math.round(val * imgRatio * 100) / 100;
+        setWidthCm(calcW);
+        setWidthInput(String(calcW));
+        setFitBox({ w: calcW, h: val });
+      } else if (lockRatio) {
         // Chỉ khi người dùng chủ động bật "Khóa tỷ lệ"
         const currentRatio = widthCm > 0 && heightCm > 0 ? widthCm / heightCm : imgRatio;
         const calcW = parseFloat((val * currentRatio).toFixed(1));
         setWidthCm(calcW);
         setWidthInput(String(calcW));
-      } else {
-        // Chế độ Free Size: luôn đặt fitMode = 'fill' để tự do crop theo kích thước nhập
-        if (fitMode !== 'fill') setFitMode('fill');
       }
     }
   };
@@ -291,6 +322,10 @@ export function SizePickerDialog() {
   };
 
   const handleSelectPreset = (w: number, h: number) => {
+    if (fitMode === 'fit') {
+      applyFit(w, h);
+      return;
+    }
     const targetW = isLandscape ? Math.max(w, h) : Math.min(w, h);
     const targetH = isLandscape ? Math.min(w, h) : Math.max(w, h);
     setWidthCm(targetW);
@@ -302,14 +337,17 @@ export function SizePickerDialog() {
   };
 
   const handleApply = (openEditorModal = false) => {
-    setLastUsedSize({ widthMm: printWidthMm, heightMm: printHeightMm });
+    setLastUsedSize(
+      fitMode === 'fit'
+        ? { widthMm: cmToMm(fitBox.w), heightMm: cmToMm(fitBox.h) }
+        : { widthMm: printWidthMm, heightMm: printHeightMm }
+    );
 
     const toAdd: Parameters<typeof addObjects>[0] = [];
 
     // Effective dimensions per mode
     const effectiveWidthMm = printWidthMm;
-    const effectiveHeightMm =
-      fitMode === 'fit' ? cmToMm(parseFloat((printWidthCm / imgRatio).toFixed(2))) : printHeightMm;
+    const effectiveHeightMm = printHeightMm;
 
     pendingImages.forEach((img) => {
       // For the active image, use the interactive crop
@@ -340,7 +378,9 @@ export function SizePickerDialog() {
 
       // Chế độ "giữ trọn ảnh": mỗi ảnh tự tính chiều cao theo tỉ lệ RIÊNG của nó
       // (bản cũ dùng tỉ lệ của ảnh đang xem cho mọi ảnh => các ảnh khác bị méo).
-      const heightForThis = fitMode === 'fit' ? Math.round((effectiveWidthMm / imgR) * 10) / 10 : frameH;
+      const fitThis = img === activeImg ? null : containCm(fitBox.w, fitBox.h, imgR);
+      const widthForThis = fitMode === 'fit' ? (fitThis ? cmToMm(fitThis.w) : effectiveWidthMm) : frameW;
+      const heightForThis = fitMode === 'fit' ? (fitThis ? cmToMm(fitThis.h) : effectiveHeightMm) : frameH;
 
       for (let i = 0; i < copies; i++) {
         toAdd.push({
@@ -349,7 +389,7 @@ export function SizePickerDialog() {
           originalWidthPx: img.width,
           originalHeightPx: img.height,
           fileName: img.fileName,
-          widthMm: fitMode === 'fit' ? effectiveWidthMm : frameW,
+          widthMm: widthForThis,
           heightMm: heightForThis,
           xMm: 0,
           yMm: 0,
@@ -554,7 +594,7 @@ export function SizePickerDialog() {
                 ) : (
                   <>
                     ✓ Giữ nguyên <strong>100% tỷ lệ ảnh gốc</strong>. Kích thước in tự tính: 
-                    <strong> {printWidthCm} × {(printWidthCm / imgRatio).toFixed(1)} cm</strong> (không cắt xén).
+                    <strong> {printWidthCm} × {printHeightCm} cm</strong>, nằm trọn trong khung {fitBox.w}×{fitBox.h} cm (không cắt xén).
                   </>
                 )}
               </div>
@@ -582,17 +622,17 @@ export function SizePickerDialog() {
                   type="button"
                   className={`fit-mode-card ${fitMode === 'fit' ? 'active' : ''}`}
                   onClick={() => {
-                    setFitMode('fit');
-                    const calcH = parseFloat((widthCm / imgRatio).toFixed(1));
-                    setHeightCm(calcH);
-                    setHeightInput(String(calcH));
+                    if (fitMode !== 'fit') {
+                      setFitMode('fit');
+                      applyFit(widthCm, heightCm);
+                    }
                   }}
                 >
                   <div className="fit-mode-title">
                     <span>🖼️ Giữ trọn ảnh gốc</span>
                   </div>
                   <div className="fit-mode-desc">
-                    In trọn vẹn không cắt góc, kích thước tự theo ảnh ({widthCm}×{(widthCm / imgRatio).toFixed(1)}cm)
+                    In trọn vẹn không cắt góc, ảnh nằm vừa trong khổ đã chọn{fitMode === 'fit' ? ` (${widthCm}×${heightCm}cm)` : ''}
                   </div>
                 </button>
               </div>
@@ -601,9 +641,11 @@ export function SizePickerDialog() {
               <div className="label">Kích thước chuẩn</div>
               <div className="preset-chip-grid">
                 {SIZE_PRESETS.map((p) => {
+                  const boxW = fitMode === 'fit' ? fitBox.w : widthCm;
+                  const boxH = fitMode === 'fit' ? fitBox.h : heightCm;
                   const isActive =
-                    (Math.abs(widthCm - p.widthCm) < 0.1 && Math.abs(heightCm - p.heightCm) < 0.1) ||
-                    (Math.abs(widthCm - p.heightCm) < 0.1 && Math.abs(heightCm - p.widthCm) < 0.1);
+                    (Math.abs(boxW - p.widthCm) < 0.1 && Math.abs(boxH - p.heightCm) < 0.1) ||
+                    (Math.abs(boxW - p.heightCm) < 0.1 && Math.abs(boxH - p.widthCm) < 0.1);
 
                   return (
                     <button
